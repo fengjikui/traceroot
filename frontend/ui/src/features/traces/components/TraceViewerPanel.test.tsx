@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, cleanup, screen, fireEvent } from "@testing-library/react";
 
 const mocks = vi.hoisted(() => ({
   sidebarCollapsed: false,
   trace: {} as unknown,
   traceError: null as unknown,
-  traceLoading: false,
+  tracePending: false,
+  useTrace: vi.fn(),
   aiPanelOpen: false,
 }));
 
@@ -23,10 +24,9 @@ vi.mock("@/components/layout/app-layout", () => ({
 }));
 
 // Trace fetch + stream — irrelevant to layout, stub them out.
-vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: mocks.trace, isLoading: mocks.traceLoading, error: mocks.traceError }),
+vi.mock("../hooks", () => ({
+  useTrace: (...args: unknown[]) => mocks.useTrace(...args),
 }));
-vi.mock("@/lib/api", () => ({ getTrace: vi.fn() }));
 vi.mock("../hooks/use-trace-stream", () => ({ useTraceStream: vi.fn() }));
 vi.mock("@/features/detectors/hooks/use-findings", () => ({
   useTraceFindings: () => ({ data: undefined }),
@@ -74,8 +74,17 @@ afterEach(() => {
   mocks.sidebarCollapsed = false;
   mocks.trace = {};
   mocks.traceError = null;
-  mocks.traceLoading = false;
+  mocks.tracePending = false;
+  mocks.useTrace.mockReset();
   mocks.aiPanelOpen = false;
+});
+
+beforeEach(() => {
+  mocks.useTrace.mockImplementation(() => ({
+    data: mocks.trace,
+    isPending: mocks.tracePending,
+    error: mocks.traceError,
+  }));
 });
 
 describe("TraceViewerPanel layout", () => {
@@ -164,15 +173,29 @@ describe("TraceViewerPanel detectors view", () => {
 });
 
 describe("TraceViewerPanel content states", () => {
+  it("loads trace details through the auth-aware trace hook", () => {
+    renderPanel();
+    expect(mocks.useTrace).toHaveBeenCalledWith("proj-1", "trace-1");
+  });
+
   it("renders the span detail panel in tree mode", () => {
     renderPanel();
     expect(screen.getByTestId("span-info")).toBeTruthy();
   });
 
   it("renders the loading state while the trace is fetching", () => {
-    mocks.traceLoading = true;
+    mocks.tracePending = true;
     renderPanel();
     expect(screen.getByText("Loading trace...")).toBeTruthy();
+  });
+
+  it("keeps the loading state ahead of stale trace errors while auth is pending", () => {
+    mocks.trace = undefined;
+    mocks.traceError = new Error("stale error");
+    mocks.tracePending = true;
+    renderPanel();
+    expect(screen.getByText("Loading trace...")).toBeTruthy();
+    expect(screen.queryByText("Error loading trace")).toBeNull();
   });
 
   it("renders the error state when the trace fetch fails", () => {
