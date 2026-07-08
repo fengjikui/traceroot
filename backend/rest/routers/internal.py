@@ -57,6 +57,23 @@ class UsageDetailsResponse(BaseModel):
     detector_runs: int = 0
 
 
+class DetectorBackfillPayload(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    project_id: str = Field(alias="projectId")
+    detector_id: str = Field(alias="detectorId")
+    start_after: datetime = Field(alias="startAfter")
+    end_before: datetime = Field(alias="endBefore")
+    limit: int = Field(default=500, ge=1, le=1000)
+
+
+class DetectorBackfillResponse(BaseModel):
+    considered: int
+    enqueued: int
+    skipped: int
+    limit: int
+
+
 @router.get(
     "/usage/total",
     response_model=UsageTotalResponse,
@@ -193,6 +210,41 @@ async def get_usage_details(
 # =============================================================================
 # Detector Endpoints (for worker/TypeScript service writes and reads)
 # =============================================================================
+
+
+@router.post(
+    "/detector-backfill",
+    response_model=DetectorBackfillResponse,
+    dependencies=[Depends(verify_internal_secret)],
+)
+async def enqueue_detector_backfill(body: DetectorBackfillPayload):
+    """Enqueue one detector against historical traces in a bounded time window."""
+    if body.end_before <= body.start_after:
+        raise HTTPException(status_code=400, detail="endBefore must be after startAfter")
+
+    from worker import detector_tasks
+
+    trace_ids = detector_tasks._get_backfill_trace_ids(
+        body.project_id,
+        to_utc_naive(body.start_after),
+        to_utc_naive(body.end_before),
+        body.limit,
+    )
+    try:
+        result = detector_tasks.enqueue_detector_backfill(
+            body.project_id,
+            body.detector_id,
+            trace_ids,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return DetectorBackfillResponse(
+        considered=int(result["considered"]),
+        enqueued=int(result["enqueued"]),
+        skipped=int(result["skipped"]),
+        limit=body.limit,
+    )
 
 
 class DetectorRunPayload(BaseModel):

@@ -7,12 +7,21 @@ import { SearchFilterBar } from "@/components/search-filter-bar";
 import { ListPagination } from "@/components/list-pagination";
 import { ProjectBreadcrumb } from "@/features/projects/components";
 import { cn, buildUrlWithFilters } from "@/lib/utils";
-import { useDetector } from "@/features/detectors/hooks/use-detectors";
+import { useBackfillDetector, useDetector } from "@/features/detectors/hooks/use-detectors";
 import { useRuns, type BackendRun } from "@/features/detectors/hooks/use-findings";
 import { DetectorRunsTable } from "@/features/detectors/components/detector-runs-table";
 import { useListPageState } from "@/lib/hooks/use-list-page-state";
 import { DETECTORS_DEFAULT_DATE_FILTER_ID } from "@/lib/date-filter";
 import { TraceViewerPanel } from "@/features/traces/components/TraceViewerPanel";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 /**
  * Which trace the consolidated panel shows. `kind` selects RCA auto-open:
@@ -26,6 +35,32 @@ const tabs = [
   { id: "findings", label: "Findings", icon: Flag },
   { id: "runs", label: "Runs", icon: History },
 ];
+
+const DEFAULT_BACKFILL_LIMIT = 500;
+const MAX_BACKFILL_LIMIT = 1000;
+
+function toDateTimeLocalValue(date: Date): string {
+  return date.toISOString().slice(0, 16);
+}
+
+function parseUtcDateTimeLocal(value: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [, y, m, d, h, min] = match;
+  const date = new Date(
+    Date.UTC(Number(y), Number(m) - 1, Number(d), Number(h), Number(min), 0, 0),
+  );
+  if (
+    date.getUTCFullYear() !== Number(y) ||
+    date.getUTCMonth() !== Number(m) - 1 ||
+    date.getUTCDate() !== Number(d) ||
+    date.getUTCHours() !== Number(h) ||
+    date.getUTCMinutes() !== Number(min)
+  ) {
+    return null;
+  }
+  return date;
+}
 
 export default function DetectorDetailPage() {
   const params = useParams();
@@ -75,6 +110,12 @@ export default function DetectorDetailPage() {
     });
 
   const { data: detector } = useDetector(projectId, detectorId);
+  const backfillMutation = useBackfillDetector(projectId, detectorId);
+  const [backfillOpen, setBackfillOpen] = useState(false);
+  const [backfillStart, setBackfillStart] = useState("");
+  const [backfillEnd, setBackfillEnd] = useState("");
+  const [backfillLimit, setBackfillLimit] = useState(String(DEFAULT_BACKFILL_LIMIT));
+  const [backfillError, setBackfillError] = useState<string | null>(null);
 
   // The Findings tab is a filtered Runs view: the same runs query restricted to
   // triggered runs (identified = Yes, i.e. finding_id IS NOT NULL).
@@ -130,6 +171,7 @@ export default function DetectorDetailPage() {
   const selectedIndex = selectedTrace
     ? activeRows.findIndex((r) => r.trace_id === selectedTrace.traceId)
     : -1;
+  const backfillErrorMessage = backfillError ?? backfillMutation.error?.message ?? null;
 
   function handleNavigate(direction: "up" | "down") {
     if (selectedIndex === -1) return;
@@ -137,6 +179,47 @@ export default function DetectorDetailPage() {
     if (nextIndex >= 0 && nextIndex < activeRows.length) {
       setSelectedTrace({ traceId: activeRows[nextIndex].trace_id, kind: "original" });
     }
+  }
+
+  function openBackfillDialog() {
+    const now = new Date();
+    const start = queryOptions.start_after
+      ? new Date(queryOptions.start_after)
+      : new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+    const end = queryOptions.end_before ? new Date(queryOptions.end_before) : now;
+
+    setBackfillStart(toDateTimeLocalValue(Number.isNaN(start.getTime()) ? now : start));
+    setBackfillEnd(toDateTimeLocalValue(Number.isNaN(end.getTime()) ? now : end));
+    setBackfillLimit(String(DEFAULT_BACKFILL_LIMIT));
+    setBackfillError(null);
+    backfillMutation.reset();
+    setBackfillOpen(true);
+  }
+
+  function submitBackfill() {
+    const start = parseUtcDateTimeLocal(backfillStart);
+    const end = parseUtcDateTimeLocal(backfillEnd);
+    const limit = Number(backfillLimit);
+
+    if (!start || !end) {
+      setBackfillError("Start and end must be valid UTC datetimes.");
+      return;
+    }
+    if (end <= start) {
+      setBackfillError("End must be after start.");
+      return;
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BACKFILL_LIMIT) {
+      setBackfillError(`Limit must be an integer between 1 and ${MAX_BACKFILL_LIMIT}.`);
+      return;
+    }
+
+    setBackfillError(null);
+    backfillMutation.mutate({
+      startAfter: start.toISOString(),
+      endBefore: end.toISOString(),
+      limit,
+    });
   }
 
   return (
@@ -154,7 +237,19 @@ export default function DetectorDetailPage() {
             Detectors
           </button>
           <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-          <span className="text-[13px] font-medium">{detector?.name ?? detectorId}</span>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+            {detector?.name ?? detectorId}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={openBackfillDialog}
+            className="h-7 gap-1.5 px-2 text-[12px]"
+          >
+            <History className="h-3.5 w-3.5" />
+            Run history
+          </Button>
         </div>
 
         {/* Tabs */}
@@ -262,6 +357,76 @@ export default function DetectorDetailPage() {
           newTabPath={`/projects/${projectId}/detectors/${detectorId}`}
         />
       )}
+
+      <Dialog open={backfillOpen} onOpenChange={setBackfillOpen}>
+        <DialogContent className="max-w-[420px]" aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle className="text-[13px] font-semibold">Run history</DialogTitle>
+          </DialogHeader>
+
+          <div className="grid gap-3">
+            <label className="grid gap-1.5 text-[12px] font-medium text-muted-foreground">
+              Start (UTC)
+              <Input
+                type="datetime-local"
+                value={backfillStart}
+                onChange={(event) => setBackfillStart(event.target.value)}
+                className="h-8 text-[13px]"
+              />
+            </label>
+            <label className="grid gap-1.5 text-[12px] font-medium text-muted-foreground">
+              End (UTC)
+              <Input
+                type="datetime-local"
+                value={backfillEnd}
+                onChange={(event) => setBackfillEnd(event.target.value)}
+                className="h-8 text-[13px]"
+              />
+            </label>
+            <label className="grid gap-1.5 text-[12px] font-medium text-muted-foreground">
+              Limit
+              <Input
+                type="number"
+                min={1}
+                max={MAX_BACKFILL_LIMIT}
+                step={1}
+                value={backfillLimit}
+                onChange={(event) => setBackfillLimit(event.target.value)}
+                className="h-8 text-[13px]"
+              />
+            </label>
+
+            {backfillErrorMessage && (
+              <p className="text-[12px] text-destructive">{backfillErrorMessage}</p>
+            )}
+            {backfillMutation.data && (
+              <p className="text-[12px] text-muted-foreground">
+                {backfillMutation.data.enqueued} enqueued, {backfillMutation.data.skipped} skipped
+                from {backfillMutation.data.considered} traces.
+              </p>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setBackfillOpen(false)}
+            >
+              Close
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={submitBackfill}
+              disabled={backfillMutation.isPending}
+            >
+              {backfillMutation.isPending ? "Running..." : "Run"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

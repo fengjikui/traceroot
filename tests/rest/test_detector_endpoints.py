@@ -267,6 +267,115 @@ class TestListTraceDetectorRuns:
 
 
 # =============================================================================
+# POST /detector-backfill
+# =============================================================================
+
+
+class TestDetectorBackfill:
+    def _body(self) -> dict:
+        return {
+            "projectId": "p1",
+            "detectorId": "d1",
+            "startAfter": "2026-07-01T00:00:00Z",
+            "endBefore": "2026-07-08T00:00:00Z",
+            "limit": 250,
+        }
+
+    def test_enqueues_matching_historical_traces(self, client, secret, monkeypatch):
+        seen = {}
+
+        def fake_get_trace_ids(project_id, start_after, end_before, limit):
+            seen["query"] = (project_id, start_after, end_before, limit)
+            return ["trace-2", "trace-1"]
+
+        def fake_enqueue(project_id, detector_id, trace_ids):
+            seen["enqueue"] = (project_id, detector_id, trace_ids)
+            return {"considered": 2, "enqueued": 1, "skipped": 1}
+
+        monkeypatch.setattr(
+            "worker.detector_tasks._get_backfill_trace_ids",
+            fake_get_trace_ids,
+        )
+        monkeypatch.setattr(
+            "worker.detector_tasks.enqueue_detector_backfill",
+            fake_enqueue,
+        )
+
+        resp = client.post(
+            "/api/v1/internal/detector-backfill",
+            json=self._body(),
+            headers={"X-Internal-Secret": secret},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"considered": 2, "enqueued": 1, "skipped": 1, "limit": 250}
+        project_id, start_after, end_before, limit = seen["query"]
+        assert (project_id, limit) == ("p1", 250)
+        assert start_after.tzinfo is None
+        assert end_before.tzinfo is None
+        assert (start_after.isoformat(), end_before.isoformat()) == (
+            "2026-07-01T00:00:00",
+            "2026-07-08T00:00:00",
+        )
+        assert seen["enqueue"] == ("p1", "d1", ["trace-2", "trace-1"])
+
+    def test_rejects_empty_or_reversed_window(self, client, secret, monkeypatch):
+        monkeypatch.setattr(
+            "worker.detector_tasks._get_backfill_trace_ids",
+            lambda *args: pytest.fail("should not query traces"),
+        )
+
+        resp = client.post(
+            "/api/v1/internal/detector-backfill",
+            json={
+                **self._body(),
+                "startAfter": "2026-07-08T00:00:00Z",
+                "endBefore": "2026-07-01T00:00:00Z",
+            },
+            headers={"X-Internal-Secret": secret},
+        )
+
+        assert resp.status_code == 400
+
+    def test_missing_detector_returns_404(self, client, secret, monkeypatch):
+        monkeypatch.setattr(
+            "worker.detector_tasks._get_backfill_trace_ids",
+            lambda *args: ["trace-1"],
+        )
+
+        def fake_enqueue(*args):
+            raise LookupError("Detector not found")
+
+        monkeypatch.setattr(
+            "worker.detector_tasks.enqueue_detector_backfill",
+            fake_enqueue,
+        )
+
+        resp = client.post(
+            "/api/v1/internal/detector-backfill",
+            json=self._body(),
+            headers={"X-Internal-Secret": secret},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Detector not found"
+
+    def test_rejects_out_of_range_limit(self, client, secret):
+        resp = client.post(
+            "/api/v1/internal/detector-backfill",
+            json={**self._body(), "limit": 1001},
+            headers={"X-Internal-Secret": secret},
+        )
+
+        assert resp.status_code == 422
+
+    def test_requires_internal_secret(self, client):
+        resp = client.post("/api/v1/internal/detector-backfill", json=self._body())
+
+        assert resp.status_code == 403
+
+
+# =============================================================================
 # POST /detector-findings
 # =============================================================================
 

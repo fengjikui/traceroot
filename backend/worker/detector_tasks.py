@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import uuid
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ def _sample_passes(trace_id: str, detector_id: str, sample_rate: float | None) -
     return int.from_bytes(digest[:8], "big") / 2**64 < rate / 100.0
 
 
-def _add_bullmq_job(job_id: str, data: dict) -> None:
+def _add_bullmq_job(job_id: str, data: dict, delay_ms: int = EVALUATOR_DELAY) -> None:
     """Enqueue one delayed detection job via the official BullMQ client.
 
     The ``job_id`` is BullMQ's dedup handle: re-adding the same id is a no-op, so
@@ -131,6 +132,8 @@ def _add_bullmq_job(job_id: str, data: dict) -> None:
             to dedup repeated adds for the same trace.
         data (dict): Job payload handed to the worker — ``traceId``,
             ``detectorIds`` and ``projectId``.
+        delay_ms (int): Initial BullMQ delay. Ingest-triggered runs wait for the
+            quiet window; historical backfills can enqueue immediately.
 
     Returns:
         None.
@@ -147,7 +150,7 @@ def _add_bullmq_job(job_id: str, data: dict) -> None:
                 data,
                 {
                     "jobId": job_id,
-                    "delay": EVALUATOR_DELAY,
+                    "delay": delay_ms,
                     # The worker throws on a transient time-since-last-span/eval
                     # failure and relies on these retries. Back them off
                     # exponentially (5s, 10s, 20s, 40s) so a brief backend or
@@ -196,6 +199,18 @@ def _passes_trigger(trace_summary: dict, conditions: list[dict]) -> bool:
     return all(_eval_condition(trace_summary, c) for c in conditions)
 
 
+def _normalize_conditions(conditions) -> list[dict]:
+    """Normalize detector trigger conditions read from Postgres JSON/JSONB."""
+    if conditions is None:
+        return []
+    if isinstance(conditions, list):
+        return conditions
+    if isinstance(conditions, str):
+        parsed = json.loads(conditions)
+        return parsed if isinstance(parsed, list) else []
+    return []
+
+
 def _get_trace_summaries(project_id: str, trace_ids: list[str]) -> dict[str, dict]:
     """
     Query ClickHouse for the fields needed for trigger evaluation.
@@ -229,6 +244,42 @@ def _get_trace_summaries(project_id: str, trace_ids: list[str]) -> dict[str, dic
     return summaries
 
 
+def _get_backfill_trace_ids(
+    project_id: str,
+    start_after: datetime,
+    end_before: datetime,
+    limit: int,
+) -> list[str]:
+    """Return recent distinct trace ids inside the bounded backfill window."""
+    from db.clickhouse.client import get_clickhouse_client
+
+    ch = get_clickhouse_client()
+    result = ch.query(
+        """
+        SELECT trace_id
+        FROM (
+            SELECT
+                trace_id,
+                max(trace_start_time) AS trace_start_time
+            FROM traces
+            WHERE project_id = {project_id:String}
+              AND trace_start_time >= {start_after:DateTime64(3)}
+              AND trace_start_time < {end_before:DateTime64(3)}
+            GROUP BY trace_id
+        )
+        ORDER BY trace_start_time DESC
+        LIMIT {limit:UInt32}
+        """,
+        parameters={
+            "project_id": project_id,
+            "start_after": start_after,
+            "end_before": end_before,
+            "limit": limit,
+        },
+    )
+    return [str(row[0]) for row in result.result_rows]
+
+
 def _get_active_detectors(project_id: str) -> list[dict]:
     """
     Fetch active detectors and their trigger conditions from PostgreSQL using psycopg2.
@@ -256,25 +307,93 @@ def _get_active_detectors(project_id: str) -> list[dict]:
 
     detectors = []
     for detector_id, sample_rate, conditions in rows:
-        # conditions is a JSON field; psycopg2 may return dict or None
-        if conditions is None:
-            cond_list = []
-        elif isinstance(conditions, list):
-            cond_list = conditions
-        elif isinstance(conditions, str):
-            cond_list = json.loads(conditions)
-        else:
-            # Already parsed by psycopg2 (dict/list from JSONB)
-            cond_list = conditions if isinstance(conditions, list) else []
-
         detectors.append(
             {
                 "id": detector_id,
                 "sample_rate": sample_rate,
-                "conditions": cond_list,
+                "conditions": _normalize_conditions(conditions),
             }
         )
     return detectors
+
+
+def _get_detector_for_backfill(project_id: str, detector_id: str) -> dict | None:
+    """Fetch one detector and its trigger conditions for manual backfill."""
+    import psycopg2
+
+    from shared.config import settings
+
+    conn = psycopg2.connect(settings.database_url)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT d.id, d.sample_rate, d.enabled, dt.conditions
+                FROM detectors d
+                LEFT JOIN detector_triggers dt ON dt.detector_id = d.id
+                WHERE d.project_id = %s AND d.id = %s
+                """,
+                (project_id, detector_id),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return None
+    det_id, sample_rate, enabled, conditions = row
+    return {
+        "id": det_id,
+        "sample_rate": sample_rate,
+        "enabled": bool(enabled),
+        "conditions": _normalize_conditions(conditions),
+    }
+
+
+def _backfill_job_id(project_id: str, trace_id: str, detector_id: str) -> str:
+    """BullMQ job id for a one-detector historical backfill run."""
+    return f"{project_id}--{trace_id}--{detector_id}"
+
+
+def enqueue_detector_backfill(project_id: str, detector_id: str, trace_ids: list[str]) -> dict:
+    """Enqueue one detector against historical traces.
+
+    Unlike ingest-triggered enqueue, this is detector-scoped. It intentionally
+    avoids the trace-level Redis NX lock used by root-bearing ingest batches,
+    while the BullMQ job id stays deterministic per (project, trace, detector).
+    """
+    detector = _get_detector_for_backfill(project_id, detector_id)
+    if detector is None:
+        raise LookupError("Detector not found")
+    if not trace_ids:
+        return {"considered": 0, "enqueued": 0, "skipped": 0}
+    if not detector["enabled"]:
+        return {"considered": len(trace_ids), "enqueued": 0, "skipped": len(trace_ids)}
+
+    summaries = _get_trace_summaries(project_id, trace_ids)
+    enqueued = 0
+    skipped = 0
+
+    for trace_id in trace_ids:
+        summary = summaries.get(trace_id, {})
+        if not _passes_trigger(summary, detector["conditions"]) or not _sample_passes(
+            trace_id, detector["id"], detector["sample_rate"]
+        ):
+            skipped += 1
+            continue
+
+        _add_bullmq_job(
+            _backfill_job_id(project_id, trace_id, detector["id"]),
+            {
+                "traceId": trace_id,
+                "detectorIds": [detector["id"]],
+                "projectId": project_id,
+            },
+            delay_ms=0,
+        )
+        enqueued += 1
+
+    return {"considered": len(trace_ids), "enqueued": enqueued, "skipped": skipped}
 
 
 def _claim_and_enqueue(

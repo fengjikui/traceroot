@@ -95,6 +95,19 @@ export interface UpdateDetectorInput {
   detectionSource?: "system" | "byok";
 }
 
+export interface BackfillDetectorInput {
+  startAfter: string;
+  endBefore: string;
+  limit?: number;
+}
+
+export interface BackfillDetectorResponse {
+  considered: number;
+  enqueued: number;
+  skipped: number;
+  limit: number;
+}
+
 async function updateDetector(
   projectId: string,
   detectorId: string,
@@ -115,6 +128,20 @@ async function deleteDetector(projectId: string, detectorId: string): Promise<vo
     method: "DELETE",
   });
   if (!res.ok) throw new Error(`Failed to delete detector: ${res.status}`);
+}
+
+async function backfillDetector(
+  projectId: string,
+  detectorId: string,
+  input: BackfillDetectorInput,
+): Promise<BackfillDetectorResponse> {
+  const res = await fetch(`/api/projects/${projectId}/detectors/${detectorId}/backfill`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(`Failed to backfill detector: ${res.status}`);
+  return res.json() as Promise<BackfillDetectorResponse>;
 }
 
 /** List detectors for the list page (paginated, optional search). */
@@ -203,6 +230,17 @@ export function useDeleteDetector(projectId: string) {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["detectors"] });
       broadcastQueryInvalidation(["detectors"]);
+    },
+  });
+}
+
+export function useBackfillDetector(projectId: string, detectorId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: BackfillDetectorInput) => backfillDetector(projectId, detectorId, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["detector-runs", projectId, detectorId] });
+      broadcastQueryInvalidation(["detector-runs", projectId, detectorId]);
     },
   });
 }

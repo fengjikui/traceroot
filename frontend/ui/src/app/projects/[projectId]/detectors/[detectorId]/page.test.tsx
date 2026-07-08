@@ -6,6 +6,13 @@ const mocks = vi.hoisted(() => ({
   push: vi.fn(),
   useRuns: vi.fn(),
   searchParam: vi.fn((_key: string): string | null => null),
+  backfillMutate: vi.fn(),
+  backfillReset: vi.fn(),
+  backfillState: {
+    isPending: false,
+    data: null as null | { considered: number; enqueued: number; skipped: number; limit: number },
+    error: null as Error | null,
+  },
 }));
 
 vi.mock("next/navigation", () => ({
@@ -29,6 +36,13 @@ vi.mock("@/lib/hooks/use-list-page-state", () => ({
 
 vi.mock("@/features/detectors/hooks/use-detectors", () => ({
   useDetector: () => ({ data: { name: "My Detector" } }),
+  useBackfillDetector: () => ({
+    mutate: mocks.backfillMutate,
+    reset: mocks.backfillReset,
+    isPending: mocks.backfillState.isPending,
+    data: mocks.backfillState.data,
+    error: mocks.backfillState.error,
+  }),
 }));
 
 // Both tabs are the same table: the page calls useRuns twice — once with
@@ -128,6 +142,11 @@ afterEach(() => {
   mocks.useRuns.mockImplementation(defaultUseRuns);
   mocks.searchParam.mockReset();
   mocks.searchParam.mockReturnValue(null);
+  mocks.backfillMutate.mockReset();
+  mocks.backfillReset.mockReset();
+  mocks.backfillState.isPending = false;
+  mocks.backfillState.data = null;
+  mocks.backfillState.error = null;
 });
 
 describe("DetectorDetailPage", () => {
@@ -273,5 +292,44 @@ describe("DetectorDetailPage", () => {
     render(<DetectorDetailPage />);
 
     expect(screen.getByText("No findings found")).toBeTruthy();
+  });
+
+  it("submits a bounded history run from the dialog", () => {
+    mocks.useRuns.mockImplementation(defaultUseRuns);
+    render(<DetectorDetailPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Run history" }));
+    fireEvent.change(screen.getByLabelText("Start (UTC)"), {
+      target: { value: "2026-07-01T00:00" },
+    });
+    fireEvent.change(screen.getByLabelText("End (UTC)"), {
+      target: { value: "2026-07-08T00:00" },
+    });
+    fireEvent.change(screen.getByLabelText("Limit"), { target: { value: "250" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+
+    expect(mocks.backfillReset).toHaveBeenCalled();
+    expect(mocks.backfillMutate).toHaveBeenCalledWith({
+      startAfter: "2026-07-01T00:00:00.000Z",
+      endBefore: "2026-07-08T00:00:00.000Z",
+      limit: 250,
+    });
+  });
+
+  it("rejects an invalid history window before mutating", () => {
+    mocks.useRuns.mockImplementation(defaultUseRuns);
+    render(<DetectorDetailPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Run history" }));
+    fireEvent.change(screen.getByLabelText("Start (UTC)"), {
+      target: { value: "2026-07-08T00:00" },
+    });
+    fireEvent.change(screen.getByLabelText("End (UTC)"), {
+      target: { value: "2026-07-01T00:00" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+
+    expect(screen.getByText("End must be after start.")).toBeTruthy();
+    expect(mocks.backfillMutate).not.toHaveBeenCalled();
   });
 });

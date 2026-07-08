@@ -2,6 +2,7 @@
 
 import json
 import threading
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -191,6 +192,232 @@ class TestPrimaryEnqueue:
 
         assert added == [f"{PROJECT}--{TRACE}"]
         assert _lock_state(fake_redis)["state"] == "pending"
+
+
+# ── Detector-scoped historical backfill ─────────────────────────────────
+
+
+class TestDetectorBackfill:
+    def test_normalizes_json_conditions_from_database(self):
+        parsed = [{"field": "environment", "op": "=", "value": "prod"}]
+
+        assert dt._normalize_conditions(None) == []
+        assert dt._normalize_conditions(parsed) == parsed
+        assert dt._normalize_conditions(json.dumps(parsed)) == parsed
+        assert dt._normalize_conditions(json.dumps({"field": "environment"})) == []
+        assert dt._normalize_conditions({"field": "environment"}) == []
+
+    def test_get_backfill_trace_ids_queries_bounded_window(self, monkeypatch):
+        class FakeResult:
+            def __init__(self):
+                self.result_rows = [("trace-2",), ("trace-1",)]
+
+        class FakeClickHouse:
+            def __init__(self):
+                self.calls = []
+
+            def query(self, sql, parameters):
+                self.calls.append((sql, parameters))
+                return FakeResult()
+
+        fake_ch = FakeClickHouse()
+        monkeypatch.setattr("db.clickhouse.client.get_clickhouse_client", lambda: fake_ch)
+        start = datetime(2026, 7, 1)
+        end = datetime(2026, 7, 8)
+
+        trace_ids = dt._get_backfill_trace_ids(PROJECT, start, end, 250)
+
+        assert trace_ids == ["trace-2", "trace-1"]
+        sql, params = fake_ch.calls[0]
+        assert "FROM traces" in sql
+        assert "GROUP BY trace_id" in sql
+        assert "LIMIT {limit:UInt32}" in sql
+        assert params == {
+            "project_id": PROJECT,
+            "start_after": start,
+            "end_before": end,
+            "limit": 250,
+        }
+
+    def test_get_detector_for_backfill_returns_normalized_detector(self, monkeypatch):
+        conditions = [{"field": "environment", "op": "=", "value": "prod"}]
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql, params):
+                self.sql = sql
+                self.params = params
+
+            def fetchone(self):
+                return ("det-1", 75, True, json.dumps(conditions))
+
+        class FakeConn:
+            def __init__(self):
+                self.cursor_obj = FakeCursor()
+                self.closed = False
+
+            def cursor(self):
+                return self.cursor_obj
+
+            def close(self):
+                self.closed = True
+
+        conn = FakeConn()
+        monkeypatch.setattr("psycopg2.connect", lambda url: conn)
+
+        detector = dt._get_detector_for_backfill(PROJECT, "det-1")
+
+        assert detector == {
+            "id": "det-1",
+            "sample_rate": 75,
+            "enabled": True,
+            "conditions": conditions,
+        }
+        assert "WHERE d.project_id = %s AND d.id = %s" in conn.cursor_obj.sql
+        assert conn.cursor_obj.params == (PROJECT, "det-1")
+        assert conn.closed is True
+
+    def test_get_detector_for_backfill_returns_none_when_missing(self, monkeypatch):
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql, params):
+                pass
+
+            def fetchone(self):
+                return None
+
+        class FakeConn:
+            def __init__(self):
+                self.closed = False
+
+            def cursor(self):
+                return FakeCursor()
+
+            def close(self):
+                self.closed = True
+
+        conn = FakeConn()
+        monkeypatch.setattr("psycopg2.connect", lambda url: conn)
+
+        assert dt._get_detector_for_backfill(PROJECT, "missing") is None
+        assert conn.closed is True
+
+    def test_backfill_job_id_is_detector_scoped(self):
+        assert dt._backfill_job_id("proj", "trace", "det") == "proj--trace--det"
+
+    def test_enqueue_only_matching_sampled_traces(self, monkeypatch):
+        monkeypatch.setattr(
+            dt,
+            "_get_detector_for_backfill",
+            lambda project_id, detector_id: {
+                "id": detector_id,
+                "enabled": True,
+                "sample_rate": 100,
+                "conditions": [{"field": "environment", "op": "=", "value": "prod"}],
+            },
+        )
+        _patch_summaries(
+            monkeypatch,
+            {
+                "trace-1": {"environment": "prod"},
+                "trace-2": {"environment": "dev"},
+            },
+        )
+        jobs = []
+        monkeypatch.setattr(
+            dt,
+            "_add_bullmq_job",
+            lambda job_id, data, delay_ms=0: jobs.append((job_id, data, delay_ms)),
+        )
+
+        result = dt.enqueue_detector_backfill(
+            PROJECT,
+            "det-1",
+            ["trace-1", "trace-2"],
+        )
+
+        assert result == {"considered": 2, "enqueued": 1, "skipped": 1}
+        assert jobs == [
+            (
+                "proj-1--trace-1--det-1",
+                {"traceId": "trace-1", "detectorIds": ["det-1"], "projectId": PROJECT},
+                0,
+            )
+        ]
+
+    def test_disabled_detector_skips_all(self, monkeypatch):
+        monkeypatch.setattr(
+            dt,
+            "_get_detector_for_backfill",
+            lambda project_id, detector_id: {
+                "id": detector_id,
+                "enabled": False,
+                "sample_rate": 100,
+                "conditions": [],
+            },
+        )
+        monkeypatch.setattr(
+            dt,
+            "_add_bullmq_job",
+            lambda job_id, data, delay_ms=0: pytest.fail("should not enqueue"),
+        )
+
+        result = dt.enqueue_detector_backfill(PROJECT, "det-1", ["trace-1"])
+
+        assert result == {"considered": 1, "enqueued": 0, "skipped": 1}
+
+    def test_existing_detector_with_empty_window_returns_zero_without_querying_summaries(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            dt,
+            "_get_detector_for_backfill",
+            lambda project_id, detector_id: {
+                "id": detector_id,
+                "enabled": True,
+                "sample_rate": 100,
+                "conditions": [],
+            },
+        )
+        monkeypatch.setattr(
+            dt,
+            "_get_trace_summaries",
+            MagicMock(side_effect=AssertionError("should not query summaries")),
+        )
+
+        result = dt.enqueue_detector_backfill(PROJECT, "det-1", [])
+
+        assert result == {"considered": 0, "enqueued": 0, "skipped": 0}
+
+    def test_missing_detector_raises(self, monkeypatch):
+        monkeypatch.setattr(
+            dt,
+            "_get_detector_for_backfill",
+            lambda project_id, detector_id: None,
+        )
+
+        with pytest.raises(LookupError):
+            dt.enqueue_detector_backfill(PROJECT, "missing", ["trace-1"])
+
+    def test_missing_detector_raises_even_without_traces(self, monkeypatch):
+        monkeypatch.setattr(
+            dt,
+            "_get_detector_for_backfill",
+            lambda project_id, detector_id: None,
+        )
+
+        with pytest.raises(LookupError):
+            dt.enqueue_detector_backfill(PROJECT, "missing", [])
 
 
 # ── Failure release (token-checked) ─────────────────────────────────────
